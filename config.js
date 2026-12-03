@@ -489,6 +489,16 @@ config.OBJECT_RECLAIMER_BATCH_SIZE = 100;
 config.OBJECT_RECLAIMER_BATCH_DELAY = 100;
 config.OBJECT_RECLAIMER_ERROR_DELAY = 3000;
 config.OBJECT_RECLAIMER_ABORT_CONCURRENCY = 100;
+// How many pending_delete chunks the reclaimer sweeps per cycle (phase 5).
+// Independent of OBJECT_RECLAIMER_BATCH_SIZE: one batch of large objects can
+// stamp far more chunks than it has objects, so the sweep needs its own budget.
+config.OBJECT_RECLAIMER_CHUNK_BATCH_SIZE = 1000;
+// Grace period between stamping a chunk pending_delete and actually deleting it.
+// GetMapping may hand an existing chunk to an uploader (dedup) long before the
+// matching part row is inserted. Stamping removes dedup_key so no new uploader
+// can pick the chunk, and this delay covers uploaders that picked it just before
+// the stamp. See ObjectsReclaimer for the full ordering.
+config.CHUNKS_DELETE_THRESHOLD = 5 * 60 * 1000; // 5 minutes
 
 
 //////////////////

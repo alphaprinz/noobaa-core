@@ -121,6 +121,16 @@ class MapBuilder {
         /** @type {nb.Chunk[] } */
         const chunks_to_delete = [];
 
+        /**
+         * Partless chunks the scrubber found. They are stamped, not deleted:
+         * every dedup candidate is older than an hour, so the age check below is
+         * no protection for an upload that is mid-flight against this chunk.
+         * Stamping hands them to the reclaimer sweep, which rechecks and applies
+         * the same grace period as every other delete path.
+         * @type {nb.Chunk[] }
+         */
+        const chunks_to_stamp = [];
+
         /** @type {nb.Chunk[] } */
         const chunks_to_build = [];
 
@@ -139,10 +149,12 @@ class MapBuilder {
                     return;
                 }
                 if (!chunk.parts || !chunk.parts.length || !chunk.bucket) {
+                    // already queued - the reclaimer sweep owns it from here
+                    if (chunk.pending_delete) return;
                     const last_hour = this.start_run - (60 * 60 * 1000); // chunks that were created in the last hour will not be deleted
-                    dbg.log0('unreferenced chunk to delete', chunk);
+                    dbg.log0('unreferenced chunk to stamp for deletion', chunk);
                     if (chunk._id.getTimestamp().getTime() > last_hour) return;
-                    chunks_to_delete.push(chunk);
+                    chunks_to_stamp.push(chunk);
                     return;
                 }
                 const rotate_checked_chunk = await this.handle_chunk_master_keys(chunk);
@@ -154,17 +166,22 @@ class MapBuilder {
         });
 
         const chunks_to_delete_uniq = _.uniqBy(chunks_to_delete, chunk => chunk._id.toHexString());
+        const chunk_ids_to_stamp = _.uniqBy(chunks_to_stamp, chunk => chunk._id.toHexString())
+            .map(chunk => chunk._id);
 
         dbg.log1('MapBuilder.update_db:',
             'chunks_to_build', chunks_to_build.length,
             'chunks_to_delete_uniq', chunks_to_delete_uniq.length,
+            'chunk_ids_to_stamp', chunk_ids_to_stamp.length,
             'blocks_to_delete', blocks_to_delete.length);
 
         await Promise.all([
             this.evict && map_deleter.delete_parts_by_chunks(chunks_to_delete_uniq),
             map_deleter.delete_blocks(blocks_to_delete),
             map_deleter.delete_chunks(chunks_to_delete_uniq),
-
+            // re-checks in SQL that the chunk really has no live part, which also
+            // closes the gap between loading the chunk above and stamping it here
+            map_deleter.stamp_chunks_if_unreferenced(chunk_ids_to_stamp),
         ]);
 
         // Deleting objects with no parts here as the delete_parts_by_chunks need to finish before

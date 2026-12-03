@@ -769,6 +769,24 @@ mocha.describe('md_store query plan verification', function() {
         });
     });
 
+    // Batch counterparts used by the objects reclaimer. Widening the selector
+    // from one object to a list must keep the same index.
+    mocha.it('parts - find_deleted_parts_chunk_ids_of_objects', async function() {
+        const obj_ids = test_ids.obj_batch.slice(0, 5).map(o => o._id);
+        await check('find_deleted_parts_chunk_ids_of_objects',
+            () => md_store.find_deleted_parts_chunk_ids_of_objects(obj_ids), [PART], {
+            expected_indexes_by_table: {
+                [PART]: [`idx_btree_${PART}_obj`],
+            },
+        });
+    });
+
+    mocha.it('parts - soft_delete_mappings_of_objects', async function() {
+        const obj_ids = test_ids.obj_batch.slice(0, 5).map(o => o._id);
+        await check('soft_delete_mappings_of_objects',
+            () => md_store.soft_delete_mappings_of_objects(obj_ids), [PART, MPART]);
+    });
+
     mocha.it('parts - find_parts_by_chunk_ids', async function() {
         await check('find_parts_by_chunk_ids',
             () => md_store.find_parts_by_chunk_ids([test_ids.chunk._id]), [PART]);
@@ -874,6 +892,31 @@ mocha.describe('md_store query plan verification', function() {
     mocha.it('chunks - db_delete_chunks', async function() {
         await check('db_delete_chunks',
             () => md_store.db_delete_chunks([test_ids.chunk._id]), [CHUNK]);
+    });
+
+    mocha.it('chunks - stamp_chunks_pending_delete', async function() {
+        await check('stamp_chunks_pending_delete',
+            () => md_store.stamp_chunks_pending_delete([test_ids.chunk._id]), [CHUNK]);
+    });
+
+    // The reclaimer's phase 5 sweep runs on every cycle, so it must never scan
+    // the live chunks. The partial pending_delete index holds only the chunks
+    // that are actually queued for deletion.
+    mocha.it('chunks - find_chunks_pending_delete uses the pending_delete index', async function() {
+        await check('find_chunks_pending_delete',
+            () => md_store.find_chunks_pending_delete(10), [CHUNK], {
+                expected_indexes_by_table: {
+                    [CHUNK]: [/pending_delete/],
+                },
+            });
+    });
+
+    mocha.it('chunks - sweep_pending_delete_chunks', async function() {
+        await check('sweep_pending_delete_chunks',
+            () => md_store.sweep_pending_delete_chunks({
+                delete_chunk_ids: [test_ids.chunk._id],
+                unstamp_chunk_ids: [test_ids.chunk._id],
+            }), [CHUNK, BLOCK]);
     });
 
     // ─────────────────── BLOCKS ────────────────────

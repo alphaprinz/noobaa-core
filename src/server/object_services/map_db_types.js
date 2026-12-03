@@ -49,6 +49,8 @@ class ChunkDB {
     }
 
     get _id() { return this.chunk_db._id; }
+    /** set once the reclaimer has queued this chunk for deletion */
+    get pending_delete() { return this.chunk_db.pending_delete; }
     get bucket_id() { return this.chunk_db.bucket; }
     get tier_id() { return this.chunk_db.tier; }
     get master_key_id() { return this.chunk_db.master_key_id; }

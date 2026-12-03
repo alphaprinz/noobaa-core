@@ -308,6 +308,7 @@ interface LocationInfo {
 
 interface Chunk {
     readonly _id: ID;
+    readonly pending_delete?: Date;
     readonly bucket_id: ID;
     readonly tier_id: ID;
     readonly size: number;
@@ -649,6 +650,8 @@ interface ChunkSchemaDB {
     _id: ID;
     system: ID;
     deleted?: Date;
+    /** queued for deletion by the objects reclaimer, see data_chunk_schema */
+    pending_delete?: Date;
     bucket: ID;
     tier: ID;
     tier_lru: Date;
@@ -868,6 +871,8 @@ interface MultiTableBulkOp {
     insert(table: DBCollection, doc: object): this;
     findAndUpdateOne(table: DBCollection, find: object, update: object): this;
     findAndRemoveOne(table: DBCollection, find: object): this;
+    /** like findAndUpdateOne, but the selector may match several rows */
+    update_many(table: DBCollection, selector: object, update: object): this;
     forTable(table: DBCollection): {
         insert(doc: object): MultiTableBulkOp;
         find(selector: object): {
@@ -882,6 +887,8 @@ interface MultiTableBulkOp {
 interface BulkOpResult {
     err: Error | undefined;
     ok: boolean;
+    /** per-statement results, in the order the queries were added to the bulk op */
+    results: Array<{ command: string; rowCount: number; rows?: any[] }>;
     nInserted: number;
     nMatched: number;
     nModified: number;

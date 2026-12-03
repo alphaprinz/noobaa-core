@@ -258,6 +258,14 @@ class PutMapping {
         this.delete_blocks = [];
         /** @type {nb.ID[]} */
         this.update_chunk_ids = [];
+        /**
+         * Existing chunks that GetMapping chose as dedup targets. No new chunk row
+         * is written for them, only parts pointing at them, so the insert
+         * transaction has to verify they are still live - the reclaimer may have
+         * stamped or deleted them since GetMapping ran.
+         * @type {nb.ID[]}
+         */
+        this.dup_chunk_ids = [];
         Object.seal(this);
     }
 
@@ -276,9 +284,19 @@ class PutMapping {
         }
     }
 
+    /**
+     * Unique dedup targets of this mapping, for the insert transaction's
+     * liveness check. Empty unless GetMapping found dups.
+     * @returns {nb.ID[]}
+     */
+    get_dup_chunk_ids() {
+        return _.uniqBy(this.dup_chunk_ids, id => id.toHexString());
+    }
+
     add_chunks() {
         for (const chunk of this.chunks) {
             if (chunk.dup_chunk_id) { // duplicated chunk
+                this.dup_chunk_ids.push(chunk.dup_chunk_id);
                 this.add_new_parts(chunk.parts, chunk);
             } else if (chunk._id) {
                 this.add_existing_chunk(chunk);
@@ -372,6 +390,7 @@ class PutMapping {
             chunks: this.new_chunks,
             parts: this.new_parts,
             blocks: this.new_blocks,
+            dup_chunk_ids: this.get_dup_chunk_ids(),
         });
         if (this.delete_blocks.length) {
             await map_deleter.delete_blocks(this.delete_blocks);

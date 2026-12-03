@@ -503,8 +503,16 @@ class BulkOp {
         let nMatched = 0;
         let nModified = 0;
         let nRemoved = 0;
+        /**
+         * Per-statement results, in the order the queries were added
+         * (execute_batch drops the BEGIN/COMMIT entries, so the indexes line up).
+         * Callers that need to know how many rows a specific statement touched
+         * read results[i].rowCount - a batch-wide nModified cannot tell them apart.
+         * @type {any[]}
+         */
+        let results = [];
         try {
-            const results = await this.transaction.execute_batch(this._get_batch_text());
+            results = await this.transaction.execute_batch(this._get_batch_text());
             for (const res of results) {
                 if (res.command === 'UPDATE') {
                     nModified += res.rowCount;
@@ -526,6 +534,7 @@ class BulkOp {
         return {
             err: pg_error,
             ok,
+            results,
             nInserted,
             nMatched,
             nModified,

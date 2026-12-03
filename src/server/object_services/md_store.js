@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3200]*/
+/*eslint max-lines: ["error", 3500]*/
 'use strict';
 
 /** @typedef {typeof import('../../sdk/nb')} nb */
@@ -12,7 +12,7 @@ const mime = require('mime-types');
 
 const dbg = require('../../util/debug_module')(__filename);
 const db_client = require('../../util/db_client');
-const { decode_json, escapeLiteral } = require('../../util/postgres_client.js');
+const { decode_json, escapeLiteral, PgTransaction } = require('../../util/postgres_client.js');
 
 const aggregate_functions = require('../../util/aggregate_functions');
 const object_md_schema = require('./schemas/object_md_schema');
@@ -32,6 +32,23 @@ const COMMON_CONSTANTS = require('../../common/constants');
 
 // const sql_or_conditions = (...conditions) => conditions.filter(Boolean).join(' OR ');
 const sql_and_conditions = (...conditions) => conditions.filter(Boolean).join(' AND ');
+
+// postgres error code for division_by_zero, which is how
+// MDStore#add_dup_chunks_live_check aborts an upload whose dedup target was
+// reclaimed under it. Translated here so the failure is readable in the logs.
+const PG_DIVISION_BY_ZERO = '22012';
+
+/**
+ * @param {any} err
+ * @returns {Error|undefined} a descriptive error if err is the dup-chunk guard firing
+ */
+function _dup_chunks_error(err) {
+    if (err?.code !== PG_DIVISION_BY_ZERO) return undefined;
+    const dup_err = new Error(
+        'dedup target chunk was reclaimed while the upload was in flight - retry the upload');
+    dup_err.cause = err;
+    return dup_err;
+}
 
 /**
  * Build parameterized SQL filter conditions for S3 lifecycle rule filters
@@ -279,8 +296,9 @@ class MDStore {
      * @param {any[]} [params.chunks]
      * @param {any[]} [params.parts]
      * @param {any[]} [params.blocks]
+     * @param {nb.ID[]} [params.dup_chunk_ids] existing chunks the new parts dedup against
      */
-    async insert_mappings_in_transaction({ object_md, multipart_md, chunks, parts, blocks }) {
+    async insert_mappings_in_transaction({ object_md, multipart_md, chunks, parts, blocks, dup_chunk_ids }) {
         const entries = [];
         if (object_md) entries.push({ table: this._objects, docs: [object_md] });
         if (multipart_md) entries.push({ table: this._multiparts, docs: [multipart_md] });
@@ -290,10 +308,13 @@ class MDStore {
         if (!entries.length) return;
 
         const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        // First, so the dup chunk rows are locked before anything else in this transaction.
+        this.add_dup_chunks_live_check(bulk, dup_chunk_ids);
         bulk.insert_many(entries);
         const res = await bulk.execute();
         if (!res.ok) {
-            throw res.err || new Error('insert_mappings_in_transaction: bulk insert failed');
+            throw _dup_chunks_error(res.err) || res.err ||
+                new Error('insert_mappings_in_transaction: bulk insert failed');
         }
     }
 
@@ -302,9 +323,20 @@ class MDStore {
      * in a single batched transaction (one round trip).
      * Accepts either delete_obj_id (by id) or bucket_id + key (by key) for the soft-delete.
      * When using bucket_id + key the separate find_object_null_version lookup is eliminated.
+     * @param {Object} params
+     * @param {nb.ID} [params.delete_obj_id]
+     * @param {nb.ID} [params.bucket_id]
+     * @param {string} [params.key]
+     * @param {any} params.object_md
+     * @param {any[]} [params.chunks]
+     * @param {any[]} [params.parts]
+     * @param {any[]} [params.blocks]
+     * @param {nb.ID[]} [params.dup_chunk_ids] existing chunks the new parts dedup against
      */
-    async delete_and_insert_deferred({ delete_obj_id, bucket_id, key, object_md, chunks, parts, blocks }) {
+    async delete_and_insert_deferred({ delete_obj_id, bucket_id, key, object_md, chunks, parts, blocks, dup_chunk_ids }) {
         const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        // First, so the dup chunk rows are locked before anything else in this transaction.
+        this.add_dup_chunks_live_check(bulk, dup_chunk_ids);
         const deleted_json = JSON.stringify({ deleted: new Date().toISOString(), version_past: true });
         if (delete_obj_id) {
             bulk.add_query(
@@ -330,7 +362,8 @@ class MDStore {
         ]);
         const res = await bulk.execute();
         if (!res.ok) {
-            throw res.err || new Error('delete_and_insert_deferred: bulk operation failed');
+            throw _dup_chunks_error(res.err) || res.err ||
+                new Error('delete_and_insert_deferred: bulk operation failed');
         }
     }
 
@@ -1968,6 +2001,279 @@ class MDStore {
     }
 
 
+    ///////////////////////////////
+    // OBJECTS RECLAIMER - BATCH //
+    ///////////////////////////////
+
+    /*
+     * These methods let ObjectsReclaimer release the mappings of a whole batch of
+     * objects with a fixed number of statements, instead of ~8 statements per
+     * object. Each one is a single simple statement (or, where a read has to sit
+     * between two writes, one small explicit transaction). See the phase
+     * walkthrough in objects_reclaimer.js for how they fit together.
+     */
+
+    /**
+     * Phase 1: soft-delete the parts and multiparts of a batch of objects.
+     *
+     * Both statements run in one transaction so a crash cannot leave an object
+     * with its parts deleted but its multiparts live. Soft-delete comes first and
+     * must be committed before the phase 3 ref check reads live parts, otherwise
+     * the ref check could still see a part this batch is in the middle of removing.
+     * The deleted part rows are what phase 2 reads the chunk ids from, so they
+     * survive a crash and the batch can simply be retried.
+     *
+     * @param {nb.ID[]} obj_ids
+     */
+    async soft_delete_mappings_of_objects(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return;
+        const delete_date = new Date();
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        // UPDATE objectparts SET deleted = <now> WHERE obj IN (...) AND deleted IS NULL
+        bulk.update_many(this._parts,
+            { obj: { $in: obj_ids, $exists: true }, deleted: null },
+            { $set: { deleted: delete_date } });
+        // UPDATE objectmultiparts SET deleted = <now> WHERE obj IN (...) AND deleted IS NULL
+        bulk.update_many(this._multiparts,
+            { obj: { $in: obj_ids, $exists: true }, deleted: null },
+            { $set: { deleted: delete_date } });
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('soft_delete_mappings_of_objects: bulk operation failed');
+    }
+
+    /**
+     * Soft-delete only the multiparts of a batch of objects, leaving parts and
+     * chunks alone. Used for remote-archive objects that never had a local copy,
+     * where the only local metadata to clear is the multipart rows.
+     * @param {nb.ID[]} obj_ids
+     */
+    async soft_delete_multiparts_of_objects(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return;
+        return this._multiparts.updateMany(
+            { obj: { $in: obj_ids, $exists: true }, deleted: null },
+            { $set: { deleted: new Date() } });
+    }
+
+    /**
+     * Phase 2: the chunk ids referenced by the (now soft-deleted) parts of the batch.
+     * Hits the objectparts index on obj partial-filtered to deleted rows.
+     * @param {nb.ID[]} obj_ids
+     * @returns {Promise<nb.ID[]>}
+     */
+    async find_deleted_parts_chunk_ids_of_objects(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return [];
+        const parts = await this._parts.find({
+            obj: { $in: obj_ids, $exists: true },
+            deleted: { $exists: true },
+        }, {
+            projection: { _id: 0, chunk: 1 },
+        });
+        return db_client.instance().uniq_ids(parts, 'chunk');
+    }
+
+    /**
+     * Phase 4: stamp chunks that lost their last live part.
+     *
+     * The chunk is NOT deleted here - its blocks stay readable. Stamping only
+     * unsets dedup_key, which takes the chunk out of find_chunks_by_dedup_key, so
+     * no new upload can dedup against a chunk that is on its way out. The actual
+     * delete happens in the phase 5 sweep, config.CHUNKS_DELETE_THRESHOLD later.
+     *
+     * pending_delete is only set when it is not already set, so re-running a batch
+     * does not push the stamp time forward and starve the chunk out of the sweep.
+     *
+     * @param {nb.ID[]} chunk_ids
+     */
+    async stamp_chunks_pending_delete(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return;
+        dbg.log2('stamp_chunks_pending_delete: chunk_ids', chunk_ids.length);
+        // UPDATE datachunks SET pending_delete = <now>, dedup_key removed
+        //  WHERE _id IN (...) AND deleted IS NULL AND pending_delete IS NULL
+        return this._chunks.updateMany({
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: null,
+        }, {
+            $set: { pending_delete: new Date() },
+            $unset: { dedup_key: true },
+        });
+    }
+
+    /**
+     * Phase 5a: the oldest chunks waiting in the pending_delete set.
+     *
+     * Written as plain SQL so the predicate matches the datachunks 'pending_delete'
+     * partial index exactly (see data_chunk_indexes.js) and this stays a bounded
+     * index scan rather than a scan over every live chunk. The index holds only
+     * chunks that are actually waiting, so it is tiny.
+     *
+     * pending_delete is stored as an ISO-8601 UTC string, whose text order is
+     * chronological, so ORDER BY on the indexed expression needs no cast and
+     * drains a backlog oldest-first.
+     *
+     * @param {number} limit
+     * @returns {Promise<{_id: nb.ID, pending_delete: Date}[]>}
+     */
+    async find_chunks_pending_delete(limit) {
+        const query = `
+            SELECT c.data ->> '_id' AS chunk_id,
+                   c.data ->> 'pending_delete' AS pending_delete
+            FROM ${this._chunks.name} c
+            WHERE c.data ? 'pending_delete'
+              AND (c.data->'deleted' IS NULL OR c.data->'deleted' = 'null'::jsonb)
+            ORDER BY c.data ->> 'pending_delete'
+            LIMIT $1
+        `;
+        const res = await db_client.instance().executeSQL(query, [limit], { preferred_pool: this._postgres_pool });
+        return res.rows.map(row => ({
+            _id: db_client.instance().parse_object_id(row.chunk_id),
+            pending_delete: new Date(row.pending_delete),
+        }));
+    }
+
+    /**
+     * Phase 5c: finish off the chunks the sweep decided about, in one transaction.
+     *
+     * @param {Object} params
+     * @param {nb.ID[]} [params.delete_chunk_ids] chunks that are still unreferenced
+     * @param {nb.ID[]} [params.unstamp_chunk_ids] chunks that got a live part again
+     * @returns {Promise<{chunks: number, blocks: number, unstamped: number}>}
+     */
+    async sweep_pending_delete_chunks({ delete_chunk_ids = [], unstamp_chunk_ids = [] }) {
+        if (!delete_chunk_ids.length && !unstamp_chunk_ids.length) {
+            return { chunks: 0, blocks: 0, unstamped: 0 };
+        }
+        const now = new Date().toISOString();
+        const trans = new PgTransaction(db_client.instance().get_pool(this._postgres_pool));
+        try {
+            // begin() inside the try, so a connection taken from the pool is
+            // always returned by the finally below even if BEGIN itself fails.
+            await trans.begin();
+            let chunks = 0;
+            let blocks = 0;
+            let unstamped = 0;
+
+            if (delete_chunk_ids.length) {
+                const ids = delete_chunk_ids.map(String);
+                // (1) Soft-delete the chunks that are still stamped.
+                // The "still stamped" check is the race point: an upload that
+                // deduped against one of these chunks clears the stamp with its
+                // own UPDATE of the same row (see ensure_dup_chunks_live), so
+                // postgres serializes the two and the loser matches zero rows.
+                const del_res = await trans.query(
+                    `UPDATE ${this._chunks.name}
+                        SET data = (data - 'pending_delete' - 'dedup_key')
+                                   || jsonb_build_object('deleted', $2::text)
+                      WHERE _id = ANY($1::char(24)[])
+                        AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)
+                        AND data ? 'pending_delete'`,
+                    [ids, now]);
+                chunks = del_res.rowCount;
+
+                // (2) Read back which of them are deleted now. The block delete
+                // must follow the chunk rows and not the id list we came in with:
+                // a chunk resurrected by (1)'s race keeps its blocks.
+                const deleted_res = await trans.query(
+                    `SELECT data->>'_id' AS chunk_id FROM ${this._chunks.name}
+                      WHERE _id = ANY($1::char(24)[])
+                        AND NOT (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)`,
+                    [ids]);
+                const deleted_ids = deleted_res.rows.map(row => row.chunk_id);
+
+                if (deleted_ids.length) {
+                    // (3) Soft-delete their blocks. Same transaction as (1), so a
+                    // crash can never leave live blocks under a deleted chunk.
+                    // The blocks are removed from storage later, by
+                    // agent_blocks_reclaimer.
+                    const blocks_res = await trans.query(
+                        `UPDATE ${this._blocks.name}
+                            SET data = data || jsonb_build_object('deleted', $2::text)
+                          WHERE data->>'chunk' = ANY($1) AND data ? 'chunk'
+                            AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)`,
+                        [deleted_ids, now]);
+                    blocks = blocks_res.rowCount;
+                }
+            }
+
+            if (unstamp_chunk_ids.length) {
+                // (4) A chunk that gained a live part while it was stamped has to
+                // leave the pending set, or every later sweep rescans it forever.
+                // dedup_key is restored from digest, which is what set it in the
+                // first place (map_api_types: dedup_key = digest).
+                const unstamp_res = await trans.query(
+                    `UPDATE ${this._chunks.name}
+                        SET data = CASE WHEN data ? 'digest'
+                                        THEN (data - 'pending_delete')
+                                             || jsonb_build_object('dedup_key', data->'digest')
+                                        ELSE data - 'pending_delete' END
+                      WHERE _id = ANY($1::char(24)[])
+                        AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)
+                        AND data ? 'pending_delete'`,
+                    [unstamp_chunk_ids.map(String)]);
+                unstamped = unstamp_res.rowCount;
+            }
+
+            await trans.commit();
+            return { chunks, blocks, unstamped };
+        } catch (err) {
+            dbg.error('sweep_pending_delete_chunks failed', err);
+            try {
+                if (trans.pg_client) await trans.rollback();
+            } catch (rollback_err) {
+                dbg.warn('sweep_pending_delete_chunks: rollback failed', rollback_err);
+            }
+            throw err;
+        } finally {
+            trans.release();
+        }
+    }
+
+    /**
+     * Called from the upload path for chunks that GetMapping handed out as dedup
+     * targets, inside the same transaction that inserts the parts referencing them.
+     *
+     * GetMapping picks a chunk and the part row is inserted later, so the reclaimer
+     * can stamp the chunk in between. Two simple statements close that window:
+     *
+     *  - the UPDATE clears the stamp on any dup chunk that was stamped. It takes
+     *    the chunk's row lock, which is the same row the sweep's delete updates, so
+     *    only one of the two can win. The WHERE keeps it a no-op for the normal
+     *    case of an unstamped chunk, so hot dedup chunks are not rewritten on
+     *    every upload.
+     *  - the SELECT then asserts that every dup chunk is live and unstamped. If the
+     *    sweep won the race the chunk is already deleted, the count comes up short
+     *    and the division by zero aborts this transaction - the upload fails
+     *    instead of committing a part that points at deleted data.
+     *
+     * @param {nb.MultiTableBulkOp} bulk
+     * @param {nb.ID[]} [dup_chunk_ids]
+     */
+    add_dup_chunks_live_check(bulk, dup_chunk_ids) {
+        if (!dup_chunk_ids || !dup_chunk_ids.length) return;
+        const ids_sql = dup_chunk_ids.map(id => escapeLiteral(String(id))).join(', ');
+        bulk.add_query(
+            `UPDATE ${this._chunks.name}
+                SET data = CASE WHEN data ? 'digest'
+                                THEN (data - 'pending_delete')
+                                     || jsonb_build_object('dedup_key', data->'digest')
+                                ELSE data - 'pending_delete' END
+              WHERE _id IN (${ids_sql})
+                AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)
+                AND data ? 'pending_delete'`);
+        // The division is how a plain SELECT aborts the transaction: the count
+        // comes out 0 only when a dup chunk is missing, and dividing by it fails
+        // the statement. It has to be written as 1/(<predicate>)::int rather than
+        // a CASE around a literal 1/0 - postgres constant-folds the literal at
+        // plan time and would raise the error on every upload.
+        bulk.add_query(
+            `SELECT 1/(count(*) = ${dup_chunk_ids.length})::int AS dup_chunks_live
+               FROM ${this._chunks.name}
+              WHERE _id IN (${ids_sql})
+                AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)
+                AND NOT data ? 'pending_delete'`);
+    }
+
+
     ////////////
     // CHUNKS //
     ////////////
@@ -2235,7 +2541,9 @@ class MDStore {
                 deleted: delete_date
             },
             $unset: {
-                dedup_key: true
+                dedup_key: true,
+                // a chunk deleted through this path must not keep a stale stamp
+                pending_delete: true
             }
         });
     }

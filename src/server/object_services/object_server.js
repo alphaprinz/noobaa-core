@@ -652,6 +652,7 @@ async function _complete_simple_upload(req) {
             chunks: put_map.new_chunks,
             parts: put_map.new_parts,
             blocks: put_map.new_blocks,
+            dup_chunk_ids: put_map.get_dup_chunk_ids(),
         };
 
         // Apply final metadata to the deferred object before it gets inserted into the DB.
@@ -935,6 +936,7 @@ async function complete_multipart(req) {
             chunks: put_map.new_chunks,
             parts: put_map.new_parts,
             blocks: put_map.new_blocks,
+            dup_chunk_ids: put_map.get_dup_chunk_ids(),
         });
     } else {
         await MDStore.instance().update_multipart_by_id(multipart_id, set_updates);
@@ -2873,7 +2875,7 @@ async function _complete_object_multiparts(obj, multipart_req) {
     // Chunk dereferencing must run after the part deletions commit, since it reads which
     // chunks are now unreferenced; keep it out of the batch rather than racing it.
     if (chunks_to_dereference.length) {
-        await map_deleter.delete_chunks_if_unreferenced(chunks_to_dereference);
+        await map_deleter.stamp_chunks_if_unreferenced(chunks_to_dereference);
     }
 
     return {

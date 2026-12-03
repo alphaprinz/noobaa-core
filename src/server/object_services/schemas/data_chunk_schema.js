@@ -41,6 +41,13 @@ module.exports = {
         system: { objectid: true },
         deleted: { date: true },
 
+        // Set by the reclaimer when the chunk's last live part was soft-deleted.
+        // The chunk is still live and its blocks are intact; it is only deleted
+        // by a later reclaimer sweep, once config.CHUNKS_DELETE_THRESHOLD has
+        // passed and the chunk still has no live part. Stamping also unsets
+        // dedup_key, so no new upload can dedup against a chunk on its way out.
+        pending_delete: { date: true },
+
         // every chunk belongs exclusively to a bucket for data placement and storage accounting
         bucket: { objectid: true },
         // tiering
