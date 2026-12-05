@@ -62,6 +62,13 @@ const nsfs_node_config_schema = {
             type: 'number',
             doc: 'number of nsfs buffer pool memory limit, suggested values 1-4GB, service restart required'
         },
+        NSFS_GET_DRAIN_TIMEOUT: {
+            type: 'number',
+            doc: 'max time (ms) one GET response chunk may wait for the client socket to drain ' +
+                'before the connection is torn down and its nsfs buffer-pool buffers are released. ' +
+                '0 disables (default). Guards the nsfs buffer pool against stalled readers, but also ' +
+                'cuts off clients slower than one buffer per this interval. hot reload'
+        },
         NSFS_OPEN_READ_MODE: {
             type: 'string',
             doc: `describes the mode of open for read, use 'rd' for direct-io reads, hot reload`
